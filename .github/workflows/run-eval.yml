@@ -327,8 +327,29 @@ jobs:
           gh release upload "${TARGET_TAG}" "${ARCHIVE}" --repo "${PRIVATE_REPO}" --clobber >/dev/null
           echo "Uploaded private archive: eval-${TASK_ID}-run${{ github.run_id }}.zip -> ${PRIVATE_REPO} release '${TARGET_TAG}'"
 
+          # Split out a clean Kaggle competition-only submission archive
+          # (excludes .ple_scratch, .helpers_cache, logs, trajectory.json, and
+          # stock Nextcloud onboarding files while keeping real .apps_data state).
+          if [[ -f private_repo/scripts/sync_best_artifacts.py ]]; then
+            SUBMISSION_OUT="${{ runner.temp }}/plebench-submission/${TASK_ID}"
+            SUBMISSION_ARCHIVE="${{ runner.temp }}/eval-submission-${TASK_ID}-run${{ github.run_id }}.zip"
+            rm -rf "${SUBMISSION_OUT}" && mkdir -p "${SUBMISSION_OUT}"
+            if python3 private_repo/scripts/sync_best_artifacts.py \
+              --from-dir "${RUN_OUT}" \
+              --artifacts-dir "${SUBMISSION_OUT}" \
+              --tasks "${TASK_ID}" \
+              --skip-trajectories \
+              --git-sha "${PLE_SKILL_FULL_SHA}"; then
+              if [[ -f "${SUBMISSION_OUT}/manifest.json" && -d "${SUBMISSION_OUT}/${TASK_ID}" ]]; then
+                (cd "${SUBMISSION_OUT}" && zip -qr "${SUBMISSION_ARCHIVE}" .)
+                gh release upload "${TARGET_TAG}" "${SUBMISSION_ARCHIVE}" --repo "${PRIVATE_REPO}" --clobber >/dev/null
+                echo "Uploaded clean submission archive: eval-submission-${TASK_ID}-run${{ github.run_id }}.zip -> ${PRIVATE_REPO} release '${TARGET_TAG}'"
+              fi
+            fi
+          fi
+
       - name: Cleanup private checkout and temp files
         if: always()
         run: |
-          rm -rf private_repo "${{ runner.temp }}/plebench-runs" "${{ runner.temp }}/plebench-tasks" "${{ runner.temp }}"/eval-*.zip /tmp/ci_runner.log /tmp/snapshot.log /tmp/litellm*.log /tmp/prepare_task.log
+          rm -rf private_repo "${{ runner.temp }}/plebench-runs" "${{ runner.temp }}/plebench-submission" "${{ runner.temp }}/plebench-tasks" "${{ runner.temp }}"/eval-*.zip /tmp/ci_runner.log /tmp/snapshot.log /tmp/litellm*.log /tmp/prepare_task.log
           echo "Workspace cleaned."
