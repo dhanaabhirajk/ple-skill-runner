@@ -328,8 +328,8 @@ jobs:
           echo "Uploaded private archive: eval-${TASK_ID}-run${{ github.run_id }}.zip -> ${PRIVATE_REPO} release '${TARGET_TAG}'"
 
           # Split out a clean Kaggle competition-only submission archive
-          # (excludes .ple_scratch, .helpers_cache, logs, trajectory.json, and
-          # stock Nextcloud onboarding files while keeping real .apps_data state).
+          # (excludes .ple_scratch, logs, trajectory.json, OS/git metadata,
+          # symlinks, and LFS pointers; no hardcoded app filename filters).
           if [[ -f private_repo/scripts/sync_best_artifacts.py ]]; then
             SUBMISSION_OUT="${{ runner.temp }}/plebench-submission/${TASK_ID}"
             SUBMISSION_ARCHIVE="${{ runner.temp }}/eval-submission-${TASK_ID}-run${{ github.run_id }}.zip"
