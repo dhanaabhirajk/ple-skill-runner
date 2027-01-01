@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       tasks:
-        description: Comma-separated task IDs to evaluate.
+        description: Comma-separated task IDs to evaluate, or "all" for every dev task.
         required: true
         type: string
       max_parallel:
-        description: Max concurrent task jobs (1-4).
+        description: Max concurrent task jobs (1-20).
         required: true
         type: string
         default: "2"
@@ -36,6 +36,16 @@ jobs:
       timeout_minutes: ${{ steps.validate.outputs.timeout_minutes }}
       ref: ${{ steps.validate.outputs.ref }}
     steps:
+      - name: Checkout private repository for dev task list
+        if: inputs.tasks == 'all' || inputs.tasks == 'ALL'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: private_repo
+          submodules: recursive
+
       - name: Validate inputs and build task matrix
         id: validate
         env:
@@ -49,26 +59,31 @@ jobs:
           import os
           import sys
 
-          raw_tasks = os.environ.get("TASKS_INPUT", "")
-          seen = set()
-          tasks = []
-          for part in raw_tasks.split(","):
-              t = part.strip()
-              if t and t not in seen:
-                  seen.add(t)
-                  tasks.append(t)
+          raw_tasks = os.environ.get("TASKS_INPUT", "").strip()
+          if raw_tasks.lower() == "all":
+              sys.path.insert(0, "private_repo/ple-eval")
+              from kit import artifacts
+              tasks = list(artifacts.load_dev_set(artifacts.DEV_SET_FILE))
+          else:
+              seen = set()
+              tasks = []
+              for part in raw_tasks.split(","):
+                  t = part.strip()
+                  if t and t not in seen:
+                      seen.add(t)
+                      tasks.append(t)
 
           if not tasks:
-              print("ERROR: 'tasks' must include at least one task ID.", file=sys.stderr)
+              print("ERROR: 'tasks' must include at least one task ID or 'all'.", file=sys.stderr)
               sys.exit(1)
 
           try:
               max_parallel = int(os.environ.get("MAX_PARALLEL_INPUT", "").strip())
           except ValueError:
-              print("ERROR: 'max_parallel' must be an integer between 1 and 4.", file=sys.stderr)
+              print("ERROR: 'max_parallel' must be an integer between 1 and 20.", file=sys.stderr)
               sys.exit(1)
-          if not (1 <= max_parallel <= 4):
-              print(f"ERROR: 'max_parallel' ({max_parallel}) must be between 1 and 4.", file=sys.stderr)
+          if not (1 <= max_parallel <= 20):
+              print(f"ERROR: 'max_parallel' ({max_parallel}) must be between 1 and 20.", file=sys.stderr)
               sys.exit(1)
 
           try:
