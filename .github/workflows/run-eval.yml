@@ -1,0 +1,301 @@
+name: Run eval (private storage)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tasks:
+        description: Comma-separated task IDs to evaluate.
+        required: true
+        type: string
+      max_parallel:
+        description: Max concurrent task jobs (1-4).
+        required: true
+        type: string
+        default: "2"
+      timeout_minutes:
+        description: Per-task job timeout in minutes (15-350).
+        required: true
+        type: string
+        default: "90"
+      ref:
+        description: Branch, tag, or SHA of the private repo to check out.
+        required: true
+        type: string
+        default: "main"
+
+env:
+  PRIVATE_REPO: dhanaabhirajk/ple_skill
+  RELEASE_TAG: eval-artifacts
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.validate.outputs.matrix }}
+      max_parallel: ${{ steps.validate.outputs.max_parallel }}
+      timeout_minutes: ${{ steps.validate.outputs.timeout_minutes }}
+      ref: ${{ steps.validate.outputs.ref }}
+    steps:
+      - name: Validate inputs and build task matrix
+        id: validate
+        env:
+          TASKS_INPUT: ${{ inputs.tasks }}
+          MAX_PARALLEL_INPUT: ${{ inputs.max_parallel }}
+          TIMEOUT_MINUTES_INPUT: ${{ inputs.timeout_minutes }}
+          REF_INPUT: ${{ inputs.ref }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          raw_tasks = os.environ.get("TASKS_INPUT", "")
+          seen = set()
+          tasks = []
+          for part in raw_tasks.split(","):
+              t = part.strip()
+              if t and t not in seen:
+                  seen.add(t)
+                  tasks.append(t)
+
+          if not tasks:
+              print("ERROR: 'tasks' must include at least one task ID.", file=sys.stderr)
+              sys.exit(1)
+
+          try:
+              max_parallel = int(os.environ.get("MAX_PARALLEL_INPUT", "").strip())
+          except ValueError:
+              print("ERROR: 'max_parallel' must be an integer between 1 and 4.", file=sys.stderr)
+              sys.exit(1)
+          if not (1 <= max_parallel <= 4):
+              print(f"ERROR: 'max_parallel' ({max_parallel}) must be between 1 and 4.", file=sys.stderr)
+              sys.exit(1)
+
+          try:
+              timeout_minutes = int(os.environ.get("TIMEOUT_MINUTES_INPUT", "").strip())
+          except ValueError:
+              print("ERROR: 'timeout_minutes' must be an integer between 15 and 350.", file=sys.stderr)
+              sys.exit(1)
+          if not (15 <= timeout_minutes <= 350):
+              print(f"ERROR: 'timeout_minutes' ({timeout_minutes}) must be between 15 and 350.", file=sys.stderr)
+              sys.exit(1)
+
+          ref = os.environ.get("REF_INPUT", "main").strip() or "main"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={json.dumps(tasks)}\n")
+              fh.write(f"max_parallel={max_parallel}\n")
+              fh.write(f"timeout_minutes={timeout_minutes}\n")
+              fh.write(f"ref={ref}\n")
+
+          print(f"Planned {len(tasks)} task(s); max_parallel={max_parallel}, timeout_minutes={timeout_minutes}, ref={ref}")
+          PY
+
+  eval:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ fromJSON(needs.plan.outputs.timeout_minutes) }}
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(needs.plan.outputs.max_parallel) }}
+      matrix:
+        task: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Free unused disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Checkout private repository with submodules
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ref: ${{ needs.plan.outputs.ref }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: private_repo
+          submodules: recursive
+
+      - name: Install uv, Harbor, and LiteLLM
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/uv" tool install harbor==0.20.0 --with websockets >/dev/null
+          "$HOME/.local/bin/uv" tool install "litellm[proxy]" >/dev/null
+          echo "Tooling installed."
+
+      - name: Start LiteLLM proxy
+        env:
+          MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
+          MODEL_API_KEYS: ${{ secrets.MODEL_API_KEYS }}
+          MODEL_PROXY_KEY: local-nvidia-proxy
+        run: |
+          if [[ -z "${MODEL_API_KEY}" && -z "${MODEL_API_KEYS}" ]]; then
+            echo "ERROR: MODEL_API_KEY or MODEL_API_KEYS secret must be configured." >&2
+            exit 1
+          fi
+          chmod +x private_repo/scripts/nvidia_litellm_proxy/start.sh
+          nohup ./private_repo/scripts/nvidia_litellm_proxy/start.sh >/tmp/litellm.log 2>&1 &
+          echo "PROXY_PID=$!" >> "$GITHUB_ENV"
+
+          for i in $(seq 1 60); do
+            if curl -sf -H "Authorization: Bearer ${MODEL_PROXY_KEY}" http://localhost:4000/v1/models >/dev/null 2>&1; then
+              echo "LiteLLM proxy is healthy after ${i}s."
+              exit 0
+            fi
+            sleep 1
+          done
+
+          echo "ERROR: LiteLLM proxy failed to become healthy within 60s (logs kept private)." >&2
+          exit 1
+
+      - name: Prepare task with runner CPU/RAM limits
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          TASK_ID: ${{ matrix.task }}
+          TASKS_DIR: ${{ runner.temp }}/plebench-tasks
+        run: |
+          uv run --directory private_repo/ple-eval python - <<'PY' >/tmp/prepare_task.log 2>&1
+          import os, pathlib, re, shutil, sys
+          sys.path.insert(0, "eval")
+          import run as eval_run
+
+          task_id = os.environ["TASK_ID"]
+          dest_root = pathlib.Path(os.environ["TASKS_DIR"])
+          dest_root.mkdir(parents=True, exist_ok=True)
+          resolved = eval_run.resolve_tasks([task_id], None, dict(os.environ))
+          src = resolved[task_id]
+          dst = dest_root / task_id
+          if dst.exists():
+              shutil.rmtree(dst)
+          shutil.copytree(src, dst)
+
+          ncpu = os.cpu_count() or 2
+          mem_total_mb = None
+          try:
+              for line in pathlib.Path("/proc/meminfo").read_text().splitlines():
+                  if line.startswith("MemTotal:"):
+                      mem_total_mb = int(line.split()[1]) // 1024
+                      break
+          except OSError:
+              pass
+
+          toml_path = dst / "task.toml"
+          text = toml_path.read_text()
+
+          def clamp_cpu(m):
+              return f"{m.group(1)}{min(int(m.group(2)), ncpu)}"
+
+          def clamp_mem(m):
+              val = int(m.group(2))
+              if mem_total_mb and val > mem_total_mb:
+                  return f"{m.group(1)}{max(2048, mem_total_mb - 1024)}"
+              return m.group(0)
+
+          text = re.sub(r"(^\s*cpus\s*=\s*)(\d+)", clamp_cpu, text, flags=re.M)
+          text = re.sub(r"(^\s*memory_mb\s*=\s*)(\d+)", clamp_mem, text, flags=re.M)
+          toml_path.write_text(text)
+          print(f"Prepared {dst} (ncpu={ncpu}, mem_total_mb={mem_total_mb})")
+          PY
+          echo "Task prepared (details redirected to private log)."
+
+      - name: Run eval (silent console; logs saved privately)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MODEL_PROXY_URL: http://localhost:4000
+          MODEL_PROXY_KEY: local-nvidia-proxy
+          JUDGE_BASE_URL: ${{ secrets.JUDGE_BASE_URL }}
+          JUDGE_API_KEY: ${{ secrets.JUDGE_API_KEY }}
+          TIMEOUT_MINUTES: ${{ needs.plan.outputs.timeout_minutes }}
+        run: |
+          RUN_OUT="${{ runner.temp }}/plebench-runs/${{ matrix.task }}"
+          mkdir -p "${RUN_OUT}"
+
+          # Leave a 7-minute buffer before hard cancellation so we can snapshot
+          # live containers and upload the private release archive cleanly.
+          SOFT_SECONDS=$(( (TIMEOUT_MINUTES - 7) * 60 ))
+          if (( SOFT_SECONDS < 60 )); then
+            SOFT_SECONDS=60
+          fi
+
+          chmod +x private_repo/scripts/snapshot_eval_containers.sh
+          echo "Starting eval with soft timeout ${SOFT_SECONDS}s (job timeout ${TIMEOUT_MINUTES}m)."
+
+          uv run --directory private_repo/ple-eval python eval/run.py .. \
+            --tasks "${{ matrix.task }}" \
+            --tasks-dir "${{ runner.temp }}/plebench-tasks" \
+            --trials 1 \
+            --no-export \
+            --out "${RUN_OUT}" >"${RUN_OUT}/ci_runner.log" 2>&1 &
+          EVAL_PID=$!
+
+          DEADLINE=$(( SECONDS + SOFT_SECONDS ))
+          NEXT_HEARTBEAT=$(( SECONDS + 300 ))
+          TIMED_OUT=0
+          while kill -0 "${EVAL_PID}" 2>/dev/null; do
+            if (( SECONDS >= DEADLINE )); then
+              TIMED_OUT=1
+              echo "Soft timeout reached (${SOFT_SECONDS}s); snapshotting live containers privately."
+              ./private_repo/scripts/snapshot_eval_containers.sh "${RUN_OUT}/timeout_snapshot" >"${RUN_OUT}/snapshot.log" 2>&1 || true
+              kill -TERM "${EVAL_PID}" 2>/dev/null || true
+              for _ in $(seq 1 30); do
+                kill -0 "${EVAL_PID}" 2>/dev/null || break
+                sleep 1
+              done
+              kill -KILL "${EVAL_PID}" 2>/dev/null || true
+              break
+            fi
+            if (( SECONDS >= NEXT_HEARTBEAT )); then
+              echo "Eval still running (${SECONDS}s elapsed)."
+              NEXT_HEARTBEAT=$(( SECONDS + 300 ))
+            fi
+            sleep 5
+          done
+
+          set +e
+          wait "${EVAL_PID}"
+          EVAL_RC=$?
+          set -e
+
+          if (( TIMED_OUT == 1 )); then
+            echo "Eval exited via soft timeout (rc=124)."
+            exit 124
+          fi
+          echo "Eval finished (rc=${EVAL_RC}, ${SECONDS}s elapsed)."
+          exit "${EVAL_RC}"
+
+      - name: Fallback snapshot and upload archive to PRIVATE repo only
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          TASK_ID: ${{ matrix.task }}
+        run: |
+          RUN_OUT="${{ runner.temp }}/plebench-runs/${TASK_ID}"
+          mkdir -p "${RUN_OUT}"
+
+          if [[ "${{ job.status }}" != "success" && ! -f "${RUN_OUT}/timeout_snapshot/docker_ps.txt" && -x private_repo/scripts/snapshot_eval_containers.sh ]]; then
+            ./private_repo/scripts/snapshot_eval_containers.sh "${RUN_OUT}/timeout_snapshot" >"${RUN_OUT}/snapshot.log" 2>&1 || true
+          fi
+
+          # Include proxy & prepare logs inside the private archive.
+          cp -f /tmp/litellm.log /tmp/litellm_backend.log /tmp/prepare_task.log "${RUN_OUT}/" 2>/dev/null || true
+
+          ARCHIVE="${{ runner.temp }}/eval-${TASK_ID}-run${{ github.run_id }}.zip"
+          (cd "${{ runner.temp }}/plebench-runs" && zip -qr "${ARCHIVE}" "${TASK_ID}")
+
+          # Ensure the private prerelease container tag exists, then upload asset.
+          if ! gh release view "${RELEASE_TAG}" --repo "${PRIVATE_REPO}" >/dev/null 2>&1; then
+            gh release create "${RELEASE_TAG}" \
+              --repo "${PRIVATE_REPO}" \
+              --title "Evaluation Artifacts" \
+              --notes "Private archive storage for eval runs triggered via public runner." \
+              --prerelease \
+              --target "${{ needs.plan.outputs.ref }}" >/dev/null
+          fi
+          gh release upload "${RELEASE_TAG}" "${ARCHIVE}" --repo "${PRIVATE_REPO}" --clobber >/dev/null
+          echo "Uploaded private archive: eval-${TASK_ID}-run${{ github.run_id }}.zip -> ${PRIVATE_REPO} release '${RELEASE_TAG}'"
+
+      - name: Cleanup private checkout and temp files
+        if: always()
+        run: |
+          rm -rf private_repo "${{ runner.temp }}/plebench-runs" "${{ runner.temp }}/plebench-tasks" "${{ runner.temp }}"/eval-*.zip /tmp/litellm*.log /tmp/prepare_task.log
+          echo "Workspace cleaned."
