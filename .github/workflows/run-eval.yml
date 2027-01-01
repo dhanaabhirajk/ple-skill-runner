@@ -295,20 +295,37 @@ jobs:
           # Include proxy & prepare logs inside the private archive.
           cp -f /tmp/ci_runner.log /tmp/snapshot.log /tmp/litellm.log /tmp/litellm_backend.log /tmp/prepare_task.log "${RUN_OUT}/" 2>/dev/null || true
 
+          # Record the exact evaluated ple_skill commit SHA and group uploads by it.
+          PLE_SKILL_FULL_SHA=""
+          PLE_SKILL_SHORT_SHA=""
+          TARGET_TAG="${RELEASE_TAG}"
+          TARGET_TITLE="Evaluation Artifacts"
+          TARGET_REF="${{ needs.plan.outputs.ref }}"
+          if [[ -d private_repo/.git ]]; then
+            PLE_SKILL_FULL_SHA="$(git -C private_repo rev-parse HEAD 2>/dev/null || true)"
+            PLE_SKILL_SHORT_SHA="$(git -C private_repo rev-parse --short=7 HEAD 2>/dev/null || true)"
+          fi
+          if [[ -n "${PLE_SKILL_FULL_SHA}" && -n "${PLE_SKILL_SHORT_SHA}" ]]; then
+            printf '%s\n' "${PLE_SKILL_FULL_SHA}" > "${RUN_OUT}/git_sha.txt"
+            TARGET_TAG="${RELEASE_TAG}-${PLE_SKILL_SHORT_SHA}"
+            TARGET_TITLE="Evaluation Artifacts (${PLE_SKILL_SHORT_SHA})"
+            TARGET_REF="${PLE_SKILL_FULL_SHA}"
+          fi
+
           ARCHIVE="${{ runner.temp }}/eval-${TASK_ID}-run${{ github.run_id }}.zip"
           (cd "${{ runner.temp }}/plebench-runs" && zip -qr "${ARCHIVE}" "${TASK_ID}")
 
-          # Ensure the private prerelease container tag exists, then upload asset.
-          if ! gh release view "${RELEASE_TAG}" --repo "${PRIVATE_REPO}" >/dev/null 2>&1; then
-            gh release create "${RELEASE_TAG}" \
+          # Ensure the private per-commit prerelease tag exists (race-safe across matrix jobs).
+          if ! gh release view "${TARGET_TAG}" --repo "${PRIVATE_REPO}" >/dev/null 2>&1; then
+            gh release create "${TARGET_TAG}" \
               --repo "${PRIVATE_REPO}" \
-              --title "Evaluation Artifacts" \
-              --notes "Private archive storage for eval runs triggered via public runner." \
+              --title "${TARGET_TITLE}" \
+              --notes "Private archive storage for eval runs on ${PRIVATE_REPO}@${PLE_SKILL_FULL_SHA:-${TARGET_REF}}." \
               --prerelease \
-              --target "${{ needs.plan.outputs.ref }}" >/dev/null
+              --target "${TARGET_REF}" >/dev/null 2>&1 || gh release view "${TARGET_TAG}" --repo "${PRIVATE_REPO}" >/dev/null
           fi
-          gh release upload "${RELEASE_TAG}" "${ARCHIVE}" --repo "${PRIVATE_REPO}" --clobber >/dev/null
-          echo "Uploaded private archive: eval-${TASK_ID}-run${{ github.run_id }}.zip -> ${PRIVATE_REPO} release '${RELEASE_TAG}'"
+          gh release upload "${TARGET_TAG}" "${ARCHIVE}" --repo "${PRIVATE_REPO}" --clobber >/dev/null
+          echo "Uploaded private archive: eval-${TASK_ID}-run${{ github.run_id }}.zip -> ${PRIVATE_REPO} release '${TARGET_TAG}'"
 
       - name: Cleanup private checkout and temp files
         if: always()
