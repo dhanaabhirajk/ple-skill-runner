@@ -208,7 +208,8 @@ jobs:
           TIMEOUT_MINUTES: ${{ needs.plan.outputs.timeout_minutes }}
         run: |
           RUN_OUT="${{ runner.temp }}/plebench-runs/${{ matrix.task }}"
-          mkdir -p "${RUN_OUT}"
+          mkdir -p "${{ runner.temp }}/plebench-runs"
+          rm -rf "${RUN_OUT}"
 
           # Leave a 7-minute buffer before hard cancellation so we can snapshot
           # live containers and upload the private release archive cleanly.
@@ -225,7 +226,7 @@ jobs:
             --tasks-dir "${{ runner.temp }}/plebench-tasks" \
             --trials 1 \
             --no-export \
-            --out "${RUN_OUT}" >"${RUN_OUT}/ci_runner.log" 2>&1 &
+            --out "${RUN_OUT}" >/tmp/ci_runner.log 2>&1 &
           EVAL_PID=$!
 
           DEADLINE=$(( SECONDS + SOFT_SECONDS ))
@@ -235,7 +236,7 @@ jobs:
             if (( SECONDS >= DEADLINE )); then
               TIMED_OUT=1
               echo "Soft timeout reached (${SOFT_SECONDS}s); snapshotting live containers privately."
-              ./private_repo/scripts/snapshot_eval_containers.sh "${RUN_OUT}/timeout_snapshot" >"${RUN_OUT}/snapshot.log" 2>&1 || true
+              ./private_repo/scripts/snapshot_eval_containers.sh "${RUN_OUT}/timeout_snapshot" >/tmp/snapshot.log 2>&1 || true
               kill -TERM "${EVAL_PID}" 2>/dev/null || true
               for _ in $(seq 1 30); do
                 kill -0 "${EVAL_PID}" 2>/dev/null || break
@@ -273,11 +274,11 @@ jobs:
           mkdir -p "${RUN_OUT}"
 
           if [[ "${{ job.status }}" != "success" && ! -f "${RUN_OUT}/timeout_snapshot/docker_ps.txt" && -x private_repo/scripts/snapshot_eval_containers.sh ]]; then
-            ./private_repo/scripts/snapshot_eval_containers.sh "${RUN_OUT}/timeout_snapshot" >"${RUN_OUT}/snapshot.log" 2>&1 || true
+            ./private_repo/scripts/snapshot_eval_containers.sh "${RUN_OUT}/timeout_snapshot" >/tmp/snapshot.log 2>&1 || true
           fi
 
           # Include proxy & prepare logs inside the private archive.
-          cp -f /tmp/litellm.log /tmp/litellm_backend.log /tmp/prepare_task.log "${RUN_OUT}/" 2>/dev/null || true
+          cp -f /tmp/ci_runner.log /tmp/snapshot.log /tmp/litellm.log /tmp/litellm_backend.log /tmp/prepare_task.log "${RUN_OUT}/" 2>/dev/null || true
 
           ARCHIVE="${{ runner.temp }}/eval-${TASK_ID}-run${{ github.run_id }}.zip"
           (cd "${{ runner.temp }}/plebench-runs" && zip -qr "${ARCHIVE}" "${TASK_ID}")
@@ -297,5 +298,5 @@ jobs:
       - name: Cleanup private checkout and temp files
         if: always()
         run: |
-          rm -rf private_repo "${{ runner.temp }}/plebench-runs" "${{ runner.temp }}/plebench-tasks" "${{ runner.temp }}"/eval-*.zip /tmp/litellm*.log /tmp/prepare_task.log
+          rm -rf private_repo "${{ runner.temp }}/plebench-runs" "${{ runner.temp }}/plebench-tasks" "${{ runner.temp }}"/eval-*.zip /tmp/ci_runner.log /tmp/snapshot.log /tmp/litellm*.log /tmp/prepare_task.log
           echo "Workspace cleaned."
