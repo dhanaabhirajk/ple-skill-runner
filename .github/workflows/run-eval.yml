@@ -271,8 +271,7 @@ jobs:
           TASK_ID: ${{ matrix.task }}
         run: |
           RUN_OUT="${{ runner.temp }}/plebench-runs/${TASK_ID}"
-          mkdir -p "${{ runner.temp }}/plebench-runs"
-          rm -rf "${RUN_OUT}"
+          mkdir -p "${RUN_OUT}"
 
           if [[ "${{ job.status }}" != "success" && ! -f "${RUN_OUT}/timeout_snapshot/docker_ps.txt" && -x private_repo/scripts/snapshot_eval_containers.sh ]]; then
             ./private_repo/scripts/snapshot_eval_containers.sh "${RUN_OUT}/timeout_snapshot" >/tmp/snapshot.log 2>&1 || true
